@@ -8,6 +8,11 @@ watcher writes the draft -> the bot DMs you the draft (infographic + caption +
 preview link) with Publish / Reject -> Publish marks it published (blog live +
 the watcher auto-posts LinkedIn). Approving in the website keeps the bot in sync.
 
+Scout picks are ONE tap: each recommendation is drafted straight away (no
+"Draft this" card), so the only card Sai sees is the finished draft with
+Publish / Reject. If a draft fails, a card offers Try again / Skip.
+SCOUT_AUTO_DRAFT=0 restores the old two-tap flow (Draft this, then Publish).
+
 Locked to one chat id. Token + chat id + the preview HMAC secret come from
 Secret Manager. Run as a local systemd --user service.
 """
@@ -26,6 +31,8 @@ DATABASE = os.environ.get("FIRESTORE_DATABASE_ID", "saiteja-site")
 ROOT = Path(__file__).resolve().parent.parent
 SITE = os.environ.get("SITE_BASE_URL", "https://saiteja.ai")
 URL_RE = re.compile(r"https?://[^\s)>\]]+")
+# One-tap scout flow: draft every recommendation without asking first.
+AUTO_DRAFT = os.environ.get("SCOUT_AUTO_DRAFT", "1").strip() != "0"
 
 
 def _secret(name: str) -> str:
@@ -151,11 +158,13 @@ def handle_message(msg: dict, db=None):
              "Publishing posts it to the blog and LinkedIn.\n\n"
              "To change a caption, <b>reply</b> to a draft (or published) card with the new wording — "
              "before publishing it updates the draft; after, it edits the live LinkedIn post.\n\n"
+             "Daily scout picks arrive already drafted — one tap to Publish or Reject.\n\n"
              "Commands: /queue  ·  /help")
         return
     if text.startswith("/help"):
         send("Send an idea (optionally with URLs or a PDF) → I queue a draft → you get it here to "
-             "Publish or Reject. Same queue as the website. /queue shows what's in flight.\n\n"
+             "Publish or Reject. Same queue as the website. /queue shows what's in flight.\n"
+             "Scout picks are drafted automatically; you only tap Publish or Reject.\n\n"
              "Reply to any draft/published card with new text to rewrite its caption "
              "(edits the live LinkedIn post once it's published).")
         return
@@ -196,14 +205,30 @@ def _draft_image(post: dict) -> str | None:
 _PRIVACY_LINE = "⚠️ possible private text - check the draft\n"
 
 
-def _draft_card(p: dict) -> str:
+def _scout_line(c: dict | None, p: dict) -> str:
+    """For a draft made from a scout pick: say so, keep the thin-day warning the
+    old Draft-this card carried, and link the original source."""
+    if not c:
+        return ""
+    v = c.get("verdict") or {}
+    bits = ["📣 scout pick · announcement" if c.get("kind") == "announcement" else "📄 scout pick"]
+    if c.get("belowBar") or v.get("belowBar"):
+        bits.append("⚠️ below bar (thin day)")
+    line = " · ".join(bits)
+    src = p.get("sourceUrl") or c.get("url")
+    if src:
+        line += f" · <a href=\"{html.escape(src, quote=True)}\">source</a>"
+    return line + "\n"
+
+
+def _draft_card(p: dict, scout: dict | None = None) -> str:
     """Approval-card text. Field caps keep the photo-CAPTION form safely under
     Telegram's 1024-char limit *with the trailing <a> tag intact* — slicing a
     long caption mid-tag makes Telegram reject the whole HTML caption (that
     silently dropped a draft once: long post → 1079-char caption → 400)."""
     cap = (p.get("linkedinPost") or p.get("summary") or "").strip()
     warn = _PRIVACY_LINE if p.get("privacyFlag") is True else ""
-    return (f"📝 <b>{html.escape(p['title'][:140])}</b>\n\n"
+    return (f"{_scout_line(scout, p)}📝 <b>{html.escape(p['title'][:140])}</b>\n\n"
             f"{html.escape((p.get('summary') or '')[:200])}\n\n{warn}"
             f"<i>LinkedIn caption:</i>\n{html.escape(cap[:360])}\n\n"
             f"📖 <a href=\"{preview_url(p['slug'])}\">read the full draft</a>\n"
@@ -224,7 +249,7 @@ def notify_ready_drafts(db):
             if p.get("tgMessageId") and not p.get("tgSynced"):
                 _awaiting_sync.add(slug)
             continue
-        body = _draft_card(p)
+        body = _draft_card(p, _scout_for_request(db, p.get("genRequestId")))
         img = _draft_image(p)
         res = (tg("sendPhoto", chat_id=CHAT_ID, photo=img, caption=body,
                   parse_mode="HTML", reply_markup=kbd(slug)) if img else None)
@@ -321,7 +346,9 @@ def handle_callback(cb: dict, db):
             tg("answerCallbackQuery", callback_query_id=cid, text="published ✓")
             _edit_status(mid, p, "✅ <b>Published</b> — posting to LinkedIn shortly.")
             _record_knowledge_publish(p, now)
+            _record_scout_decision(db, p, "published")
     elif action == "r":
+        _record_scout_decision(db, p, "rejected")
         doc.reference.delete()
         _awaiting_sync.discard(p["slug"])
         tg("answerCallbackQuery", callback_query_id=cid, text="rejected")
@@ -344,12 +371,14 @@ def _edit_status(mid, post, status_html: str):
     tg("editMessageReplyMarkup", chat_id=CHAT_ID, message_id=mid, reply_markup={"inline_keyboard": []})
 
 
-def _sync_one_published(d) -> None:
+def _sync_one_published(d, db=None) -> None:
     p = d.to_dict()
     if p.get("tgNotified") and p.get("tgMessageId") and p.get("published") and not p.get("tgSynced"):
         _edit_status(p["tgMessageId"], p, "✅ <b>Published</b> from the website.")
         d.reference.update({"tgSynced": True})
         _record_knowledge_publish(p, p.get("publishedAt") or _now())
+        if db is not None:
+            _record_scout_decision(db, p, "published")
 
 
 def sync_published_elsewhere(db):
@@ -357,7 +386,7 @@ def sync_published_elsewhere(db):
     global _initial_sync_done
     if not _initial_sync_done:
         for d in _where_eq(db.collection("blogPosts"), "published", True).stream():
-            _sync_one_published(d)
+            _sync_one_published(d, db)
         _initial_sync_done = True
     for slug in list(_awaiting_sync):
         snap = db.collection("blogPosts").document(slug).get()
@@ -366,7 +395,7 @@ def sync_published_elsewhere(db):
             continue
         p = snap.to_dict()
         if p.get("published") or p.get("tgSynced"):
-            _sync_one_published(snap)
+            _sync_one_published(snap, db)
             _awaiting_sync.discard(slug)
 
 
@@ -400,11 +429,20 @@ def _research_kbd(key: str):
 
 
 def notify_research_candidates(db):
-    """Send a Telegram card for each recommended-but-unnotified scout pick.
-    GATE 1: nothing is written until Sai taps Draft this."""
+    """Handle each recommended-but-unnotified scout pick.
+    One-tap mode (default): queue the draft at once and send nothing — the
+    draft card (Publish / Reject) is the only gate, and nothing goes public
+    without that tap. SCOUT_AUTO_DRAFT=0: the old Draft this / Skip card."""
     for d in _where_eq(db.collection("researchCandidates"), "status", "recommended").stream():
         c = d.to_dict()
         if c.get("status") != "recommended" or c.get("notified"):
+            continue
+        if AUTO_DRAFT:
+            rid = create_research_request(c, db=db)
+            # "autodrafted", not "accepted": "accepted" means Sai chose it. His
+            # real call is recorded later as scoutDecision (published/rejected).
+            d.reference.update({"status": "autodrafted", "notified": True, "genRequestId": rid})
+            print(f"auto-drafting: {(c.get('title') or '')[:50]}")
             continue
         res = send(_research_card(c), reply_markup=_research_kbd(d.id))
         mid = (res.get("result") or {}).get("message_id")
@@ -433,6 +471,61 @@ def create_research_request(c: dict, db=None) -> str:
     })[1].id
 
 
+def _scout_for_request(db, rid):
+    """The scout candidate behind a gen request, or None (DM ideas have none)."""
+    if not rid:
+        return None
+    try:
+        for d in _where_eq(db.collection("researchCandidates"), "genRequestId", rid).limit(1).stream():
+            return d.to_dict()
+    except Exception as e:  # a lookup miss must never block a draft card
+        print(f"scout lookup skipped: {e}")
+    return None
+
+
+def _record_scout_decision(db, post: dict, decision: str) -> None:
+    """Write Sai's Publish/Reject onto the scout candidate — the human label the
+    old Draft this / Skip tap used to give."""
+    rid = post.get("genRequestId")
+    if not rid:
+        return
+    try:
+        for d in _where_eq(db.collection("researchCandidates"), "genRequestId", rid).limit(1).stream():
+            d.reference.update({"scoutDecision": decision})
+    except Exception as e:
+        print(f"scout decision skipped: {e}")
+
+
+def _failed_kbd(key: str):
+    return {"inline_keyboard": [[{"text": "🔁 Try again", "callback_data": f"rd:{key}"},
+                                 {"text": "✕ Skip", "callback_data": f"rs:{key}"}]]}
+
+
+def notify_failed_scout_drafts(db):
+    """An auto-draft that failed would otherwise vanish (Sai never saw the pick).
+    Tell him once, with Try again / Skip."""
+    for d in _where_eq(db.collection("researchCandidates"), "status", "autodrafted").stream():
+        c = d.to_dict()
+        rid = c.get("genRequestId")
+        if not rid:
+            continue
+        snap = db.collection("blogGenRequests").document(rid).get()
+        r = snap.to_dict() if snap.exists else None
+        if r is not None and r.get("status") != "failed":
+            continue  # still queued / generating / ready
+        title = html.escape((c.get("title") or "")[:160])
+        err = html.escape(((r or {}).get("error") or "request missing")[:160])
+        src = html.escape(c.get("url") or "", quote=True)
+        res = send(f"⚠️ <b>Couldn't draft</b> — {title}\n<i>{err}</i>\n"
+                   f"🔗 <a href=\"{src}\">original source</a>", reply_markup=_failed_kbd(d.id))
+        mid = (res.get("result") or {}).get("message_id")
+        if mid is None:
+            print(f"draft-failed notify FAILED {d.id}: {res}")
+            continue  # stay autodrafted → retry next loop
+        d.reference.update({"status": "draftFailed", "tgMessageId": mid})
+        print(f"draft failed, asked: {(c.get('title') or '')[:50]}")
+
+
 def _edit_research_status(mid, status_html: str):
     if not mid:
         return
@@ -450,11 +543,28 @@ def handle_research_callback(db, action, key, cid):
     mid = c.get("tgMessageId")
     title = html.escape((c.get("title") or "")[:160])
     if action == "rd":
-        if c.get("status") == "accepted":
+        if c.get("status") in ("accepted", "autodrafted"):
             tg("answerCallbackQuery", callback_query_id=cid, text="already queued")
             return
-        create_research_request(c, db=db)
-        snap.reference.update({"status": "accepted"})
+        rid = c.get("genRequestId")
+        req = db.collection("blogGenRequests").document(rid).get() if rid else None
+        rstatus = (req.to_dict() or {}).get("status") if req is not None and req.exists else None
+        if rstatus is not None and rstatus != "failed":
+            # The watcher already retried it on its own; don't queue a duplicate.
+            snap.reference.update({"status": "autodrafted"})
+            done = rstatus == "ready"
+            tg("answerCallbackQuery", callback_query_id=cid,
+               text="draft already sent" if done else "already drafting")
+            _edit_research_status(mid, f"✍️ <b>Drafted</b> — {title}\nThe draft card is in this chat." if done
+                                  else f"✍️ <b>Drafting</b> — {title}\nI'll send the draft to approve.")
+            return
+        if req is not None and req.exists:
+            # Retry the same request, so a late watcher retry can't make a twin.
+            req.reference.update({"status": "queued", "error": None, "updatedAt": _now()})
+            snap.reference.update({"status": "autodrafted"})
+        else:
+            new_rid = create_research_request(c, db=db)
+            snap.reference.update({"status": "accepted", "genRequestId": new_rid})
         tg("answerCallbackQuery", callback_query_id=cid, text="queued ✍️")
         _edit_research_status(mid, f"✍️ <b>Drafting</b> — {title}\nI'll send the draft to approve.")
     elif action == "rs":
@@ -492,6 +602,7 @@ def main():
                 handle_message(msg, db=db)
             od.set({"offset": offset})
             notify_research_candidates(db)
+            notify_failed_scout_drafts(db)
             notify_ready_drafts(db)
             sync_published_elsewhere(db)
         except Exception as e:

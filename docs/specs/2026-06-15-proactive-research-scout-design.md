@@ -4,6 +4,8 @@
 **Owner:** Sai Teja Pusuluri
 **Status:** Approved direction (Q&A locked); MVP build in progress
 
+> **Update 2026-11-30 — one tap.** Scout picks no longer get a `[Draft this]` / `[Skip]` card. The bot queues the draft as soon as the pick lands (candidate status `autodrafted`), so Sai's only tap is `[Publish]` / `[Reject]` on the finished draft, which is recorded on the candidate as `scoutDecision`. A failed draft gets one `[Try again]` / `[Skip]` card. `SCOUT_AUTO_DRAFT=0` restores the two-tap flow below.
+
 ## Goal
 
 Flip the blogger from **reactive** (Sai feeds it arxiv links / ideas) to
