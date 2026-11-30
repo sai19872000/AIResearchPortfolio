@@ -222,3 +222,134 @@ def test_research_card_escapes_url_html_entities():
         "verdict": {"whyItMatters": "Important", "importance": 8, "confidence": 8},
     })
     assert 'href="https://example.com/post?a=1&amp;b=2&amp;c=&quot;quoted&quot;"' in card
+
+
+# ---- one-tap scout flow ---------------------------------------------------
+class _AddCollection(_FakeCollection):
+    def add(self, data: dict):
+        new_id = f"req{len(self._store) + 1}"
+        self._store[new_id] = dict(data)
+        return (None, types.SimpleNamespace(id=new_id))
+
+
+class _AddDB(_FakeDB):
+    def collection(self, name: str):
+        return _AddCollection(self._cols.setdefault(name, {}))
+
+
+def _rec(**kw):
+    c = {"title": "A paper", "url": "https://arxiv.org/abs/1", "kind": "research",
+         "status": "recommended", "notified": False, "verdict": {"whyItMatters": "w"}}
+    c.update(kw)
+    return c
+
+
+def test_auto_draft_queues_request_and_sends_no_card():
+    bb = _load_blog_bot()
+    db = _AddDB({"researchCandidates": {"c1": _rec()}})
+    sent = []
+    with mock.patch.object(bb, "AUTO_DRAFT", True), \
+            mock.patch.object(bb, "tg", lambda m, **kw: sent.append(m) or {"ok": True}), \
+            mock.patch.object(bb, "_now", lambda: "2026-11-30T08:00:00.000Z"):
+        bb.notify_research_candidates(db)
+        bb.notify_research_candidates(db)  # second loop must not queue a twin
+    c = db._cols["researchCandidates"]["c1"]
+    reqs = db._cols["blogGenRequests"]
+    assert sent == []
+    assert len(reqs) == 1 and c["genRequestId"] in reqs
+    assert c["status"] == "autodrafted" and c["notified"] is True
+    assert reqs[c["genRequestId"]]["status"] == "queued"
+    assert reqs[c["genRequestId"]]["sourceUrl"] == "https://arxiv.org/abs/1"
+
+
+def test_auto_draft_off_keeps_two_tap_card():
+    bb = _load_blog_bot()
+    db = _AddDB({"researchCandidates": {"c1": _rec()}})
+    sent = []
+
+    def fake_tg(m, **kw):
+        sent.append((m, kw))
+        return {"ok": True, "result": {"message_id": 9}}
+
+    with mock.patch.object(bb, "AUTO_DRAFT", False), mock.patch.object(bb, "tg", fake_tg):
+        bb.notify_research_candidates(db)
+    assert "blogGenRequests" not in db._cols or not db._cols["blogGenRequests"]
+    assert sent[0][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "rd:c1"
+    assert db._cols["researchCandidates"]["c1"]["status"] == "recommended"
+
+
+def test_failed_auto_draft_is_reported_once_and_try_again_requeues_same_request():
+    bb = _load_blog_bot()
+    db = _AddDB({
+        "researchCandidates": {"c1": _rec(status="autodrafted", notified=True, genRequestId="r1")},
+        "blogGenRequests": {"r1": {"status": "failed", "error": "boom"}},
+    })
+    sent = []
+
+    def fake_tg(m, **kw):
+        sent.append((m, kw))
+        return {"ok": True, "result": {"message_id": 77}}
+
+    with mock.patch.object(bb, "tg", fake_tg), \
+            mock.patch.object(bb, "_now", lambda: "2026-11-30T09:00:00.000Z"):
+        bb.notify_failed_scout_drafts(db)
+        bb.notify_failed_scout_drafts(db)
+        msgs = [kw for m, kw in sent if m == "sendMessage"]
+        assert len(msgs) == 1 and "Couldn't draft" in msgs[0]["text"]
+        assert db._cols["researchCandidates"]["c1"]["status"] == "draftFailed"
+        bb.handle_research_callback(db, "rd", "c1", "cb")
+    assert db._cols["blogGenRequests"]["r1"]["status"] == "queued"
+    assert len(db._cols["blogGenRequests"]) == 1  # retried, not duplicated
+    assert db._cols["researchCandidates"]["c1"]["status"] == "autodrafted"
+
+
+def test_try_again_after_watcher_already_retried_makes_no_twin():
+    bb = _load_blog_bot()
+    db = _AddDB({
+        "researchCandidates": {"c1": _rec(status="draftFailed", notified=True, genRequestId="r1", tgMessageId=5)},
+        "blogGenRequests": {"r1": {"status": "ready"}},
+    })
+    answers = []
+
+    def fake_tg(m, **kw):
+        if m == "answerCallbackQuery":
+            answers.append(kw["text"])
+        return {"ok": True}
+
+    with mock.patch.object(bb, "tg", fake_tg):
+        bb.handle_research_callback(db, "rd", "c1", "cb")
+    assert answers == ["draft already sent"]
+    assert db._cols["blogGenRequests"] == {"r1": {"status": "ready"}}
+
+
+def test_publish_and_reject_record_scout_decision():
+    bb = _load_blog_bot()
+    bb._awaiting_sync.clear()
+    for action, want in (("p", "published"), ("r", "rejected")):
+        slug = f"post-{action}"
+        db = _AddDB({
+            "researchCandidates": {"c1": _rec(status="autodrafted", genRequestId="r1")},
+            "blogPosts": {slug: {"slug": slug, "title": "T", "published": False,
+                                 "generatedBy": "watcher", "tgKey": bb.tgkey(slug),
+                                 "tgMessageId": 3, "tgIsPhoto": False, "genRequestId": "r1"}},
+        })
+        with mock.patch.object(bb, "tg", lambda m, **kw: {"ok": True}), \
+                mock.patch.object(bb, "_now", lambda: "2026-11-30T10:00:00.000Z"), \
+                mock.patch.object(bb, "knowledge", None):
+            bb.handle_callback({"id": "cb", "data": f"{action}:{bb.tgkey(slug)}"}, db)
+        assert db._cols["researchCandidates"]["c1"]["scoutDecision"] == want
+
+
+def test_scout_draft_card_shows_pick_bar_and_source_and_fits_caption():
+    import html as _html
+    import re as _re
+    bb = _load_blog_bot()
+    p = {"title": "T" * 300, "summary": "S" * 500, "linkedinPost": "L&" * 600,
+         "privacyFlag": True, "slug": "s" * 70, "sourceUrl": "https://example.com/x?a=1&b=2"}
+    scout = _rec(kind="announcement", belowBar=True)
+    card = bb._draft_card(p, scout)
+    assert "scout pick" in card and "below bar" in card
+    assert 'href="https://example.com/x?a=1&amp;b=2"' in card
+    visible = _html.unescape(_re.sub(r"<[^>]+>", "", card))
+    assert len(visible) <= 1024, len(visible)
+    assert bb._draft_card(p).startswith("📝")  # DM ideas: unchanged card
