@@ -3,7 +3,8 @@
 
 Daily one-shot (06:00 local, SCOUT_RUN_AT). Discovers new AI/ML research (arXiv, Hugging Face Daily Papers)
 and big-lab announcements (OpenAI, Anthropic, Google, DeepMind, Meta, Mistral,
-Hugging Face, Microsoft Research), runs a FUNNEL —
+Hugging Face, Microsoft Research), plus the articles that 20 watched X accounts link to
+(x_source.py: X's paid API; skipped cleanly when no token), runs a FUNNEL —
 cheap signal prefilter, then a deep multi-agent gate (assessor + adversarial
 skeptic + deterministic judge) via headless `claude` (Max OAuth, no API key) —
 and writes the top 1-3 survivors to Firestore `researchCandidates` as
@@ -13,6 +14,7 @@ asks Sai to approve (then the existing draft -> publish pipeline takes over).
   python3 scripts/research_scout.py --once          # discover + gate + write recs
   python3 scripts/research_scout.py --once --dry-run # no Firestore writes; print
   python3 scripts/research_scout.py --once --no-gate # prefilter only (debug)
+  python3 scripts/research_scout.py --x-accounts     # look up + pin the X handles, print them
 
 Auth: gcloud (owner) ADC; drops a stray GOOGLE_APPLICATION_CREDENTIALS so it
 talks to auracle-prod-311 (same as the watcher).
@@ -29,6 +31,7 @@ try:
     import knowledge  # noqa: E402
 except Exception:
     knowledge = None
+import x_source  # noqa: E402
 
 os.environ.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
 
@@ -43,8 +46,8 @@ UA = {"User-Agent": "Mozilla/5.0 saiteja-research-scout"}
 ARXIV_CATS = ["cs.AI", "cs.LG", "cs.CL", "cs.CV"]
 LOOKBACK_DAYS = float(os.environ.get("SCOUT_LOOKBACK_DAYS", "2"))
 PAPER_FINALISTS = int(os.environ.get("SCOUT_PAPER_FINALISTS", "8"))
-# 8 announcement sources feed the round-robin; 5 slots would drop 3 sources/day.
-ANN_FINALISTS = int(os.environ.get("SCOUT_ANN_FINALISTS", "8"))
+# 8 announcement feeds + X feed the round-robin; 5 slots would drop 3 sources/day.
+ANN_FINALISTS = int(os.environ.get("SCOUT_ANN_FINALISTS", "9"))
 SKEPTIC_TOP = int(os.environ.get("SCOUT_SKEPTIC_TOP", "3"))
 MAX_RECS = int(os.environ.get("SCOUT_MAX_RECS", "3"))
 # Always surface at least this many picks for Sai to review. Threshold-first: bar-clearing
@@ -71,7 +74,12 @@ KW_ADJ = ["mlops", "databricks", "data pipeline", "feature store", "serving",
 # Pure-AI publishers: everything they post is AI-relevant, so they skip the
 # keyword floor (which exists to drop non-AI posts from mixed publishers like
 # google/microsoft). Scrape sources (anthropic, meta) have no abstracts at all.
-AI_LABS = ("openai", "anthropic", "deepmind", "mistral", "meta", "huggingface")
+# "x" = an article a watched AI account linked to: the account list is the curation.
+AI_LABS = ("openai", "anthropic", "deepmind", "mistral", "meta", "huggingface", "x")
+# Each watched X account that shared a candidate adds this much (counted up to 3):
+# several leaders linking the same article is the strongest signal X gives.
+X_SHARE_BOOST = float(os.environ.get("SCOUT_X_SHARE_BOOST", "3"))
+X_STATE = GENDIR / "x_state.json"
 
 
 # ── Firestore ─────────────────────────────────────────────────────────────────
@@ -345,7 +353,8 @@ def prefilter(cands: list[dict]) -> tuple[list[dict], list[dict]]:
         title_kw = _kw_score(c["title"])
         body_kw = _kw_score(c.get("abstract") or "")
         upv = float(c["signals"].get("upvotes") or 0)
-        score = 2.0 * title_kw + body_kw + min(upv, 50) / 5.0
+        shares = len((c["signals"].get("x") or {}).get("handles") or [])
+        score = 2.0 * title_kw + body_kw + min(upv, 50) / 5.0 + X_SHARE_BOOST * min(shares, 3)
         c["signals"]["keywordScore"] = title_kw + body_kw
         c["prefilterScore"] = round(score, 2)
     papers = sorted((c for c in cands if c["kind"] == "research"),
@@ -398,7 +407,9 @@ def scout_argv(prompt: str, workdir: Path, model: str = SCOUT_MODEL) -> list[str
 
 def _run_agent(prompt: str, workdir: Path, out_name: str, timeout: int = 300) -> dict:
     workdir.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(scout_argv(prompt, workdir),
+    # The X token never reaches a gate session, even when a manual run sets it in the env.
+    env = {k: v for k, v in os.environ.items() if k != "X_BEARER_TOKEN"}
+    proc = subprocess.run(scout_argv(prompt, workdir), env=env,
                           cwd=str(ROOT), capture_output=True, text=True, timeout=timeout)
     out = workdir / out_name
     if not out.exists():
@@ -460,10 +471,13 @@ def _fence_public(text: str) -> str:
 
 def assess(c: dict, wd: Path) -> dict | None:
     tmpl = ASSESS_ANN if c["kind"] == "announcement" else ASSESS_PAPER
+    sig = dict(c["signals"])
+    if isinstance(sig.get("x"), dict):  # who shared it on X must never reach the post text
+        sig["x"] = {"sharedByWatchedAccounts": len(sig["x"].get("handles") or [])}
     prompt = tmpl.format(wd=wd.as_posix(), source=c["source"], title=c["title"],
                          authors=", ".join(c.get("authors") or [])[:300],
                          abstract=(c.get("abstract") or "(none)")[:2500],
-                         signals=json.dumps(c["signals"]))
+                         signals=json.dumps(sig))
     try:
         if knowledge is not None:
             pb = knowledge.public_block(c["title"])
@@ -724,12 +738,70 @@ def prune_scout(keep: int = int(os.environ.get("SCOUT_GEN_KEEP", "200"))) -> int
         return 0
 
 
+# ── X (Twitter) signal source ─────────────────────────────────────────────────
+_X_KEYS = ("status", "reason", "reads", "lookups", "posts", "links", "matched", "added",
+           "dropped", "checked", "missing", "gap_h")
+
+
+def add_x(cands: list[dict], persist: bool = True, skip: bool = False) -> dict:
+    """Add X-linked articles to `cands` (and X signal to feed items they match).
+    Returns the compact status stored on every pick as scoutRun.x. Never raises:
+    with no token, or when X fails, the free feeds run exactly as before."""
+    if skip or os.environ.get("SCOUT_X", "1").strip() == "0":
+        return {"status": "off"}
+    try:
+        st = x_source.run(cands, X_STATE, persist=persist)
+    except Exception as e:  # belt and braces: x_source.run already never raises
+        st = {"status": "skipped", "reason": f"X reader error ({type(e).__name__})"}
+    return {k: st[k] for k in _X_KEYS if k in st}
+
+
+def x_summary(x: dict) -> str:
+    if x.get("status") == "off":
+        return "off (no token, or switched off)"
+    if x.get("status") == "skipped":
+        return f"skipped: {x.get('reason')}"
+    out = (f"{x.get('status')}: {x.get('reads', 0)} posts read, {x.get('links', 0)} links, "
+           f"{x.get('added', 0)} new, {x.get('matched', 0)} matched a feed item")
+    return out + (f" ({x['reason']})" if x.get("reason") else "")
+
+
+def x_accounts_check() -> int:
+    """Look every watched handle up on X, pin its permanent id, print who it is."""
+    tok = x_source.token()
+    if not tok:
+        print("X: no token (X_BEARER_TOKEN) found; nothing checked.")
+        return 2
+    state = x_source.load_state(X_STATE)
+    try:
+        found, missing = x_source.lookup_accounts(x_source.accounts(), tok)
+    except x_source.XError as e:
+        print(f"X: {e.reason}")
+        return 1
+    state.setdefault("accounts", {}).update(found)
+    stamp = datetime.now().astimezone().isoformat()
+    state["missing_at"] = {**{k: v for k, v in (state.get("missing_at") or {}).items()
+                              if k not in found}, **{h.lower(): stamp for h in missing}}
+    x_source.save_state(X_STATE, state)
+    for h in x_source.accounts():
+        a = found.get(h.lower())
+        print(f"  @{h:<16} " + (f"{a['name']}  {'verified' if a['verified'] else 'NOT verified'}"
+                                f"  id {a['id']}" if a else "NOT FOUND on X"))
+    print(f"{len(found)} pinned, {len(missing)} missing")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-gate", action="store_true", help="prefilter only (debug)")
+    ap.add_argument("--no-x", action="store_true", help="skip the X source this run")
+    ap.add_argument("--x-accounts", action="store_true",
+                    help="look up the watched X handles, pin their ids, print them (~$0.20)")
     args = ap.parse_args()
+    if args.x_accounts:
+        sys.exit(x_accounts_check())
     run = run_slot()  # taken at start: a long gate must not push the run out of its slot
     print(f"scout run: {run['at']} {run['tz']} ({'scheduled' if run['scheduled'] else 'manual'})")
 
@@ -743,6 +815,8 @@ def main():
     print("discover…")
     cands = discover()
     print(f"  total unique: {len(cands)}")
+    run["x"] = add_x(cands, persist=not args.dry_run, skip=args.no_x)
+    print(f"  x: {x_summary(run['x'])} -> total {len(cands)}")
     cands = filter_seen(db, cands) if db else cands
     print(f"  after dedup: {len(cands)}")
     papers, anns = prefilter(cands)
@@ -763,7 +837,8 @@ def main():
         heartbeat.write(heartbeat.SCOUT_FILE, {
             "last_run_at": heartbeat.now_iso(), "n_candidates": len(cands),
             "n_finalists": len(papers) + len(anns), "n_recommendations": len(recs),
-            "n_below_bar": floor_n})
+            "n_below_bar": floor_n, "x_status": run["x"].get("status"),
+            "x_reads": run["x"].get("reads", 0)})
         prune_scout()
     print("done.")
 
