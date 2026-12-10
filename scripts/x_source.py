@@ -22,7 +22,7 @@ written from, and cites, that article. The tweet is never cited, quoted or store
 Pure helpers (classify, normalize, select) are module-level so tests run offline.
 """
 from __future__ import annotations
-import html, json, os, re, time, urllib.error, urllib.parse, urllib.request
+import html, ipaddress, json, os, re, socket, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -367,11 +367,42 @@ _CHALLENGE = ("just a moment...", "cf-chl", "verifying you are human", "enable j
 _LOGIN = re.compile(r"/(login|signin|sign-in|sign_in|auth|session|subscribe)(/|$)", re.I)
 
 
+def public_url(url: str, resolver=socket.getaddrinfo) -> bool:
+    """Only http(s) to public internet addresses. Links come from posts and from pages,
+    and the scout runs on the home server: never let one reach localhost, the LAN or a
+    cloud metadata address (checked again on every redirect)."""
+    p = urllib.parse.urlsplit(url or "")
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    try:
+        infos = resolver(p.hostname, p.port or (443 if p.scheme == "https" else 80),
+                         proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError, ValueError):
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if not ip.is_global or ip.is_multicast:
+            return False
+    return bool(infos)
+
+
+class _PublicOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not public_url(newurl):
+            raise urllib.error.URLError("redirect to a non-public address")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_PublicOnly)
+
+
 def fetch_page(url: str, timeout: int = 20) -> tuple[str, str] | None:
     """(final_url, html) or None when the page cannot be opened as an article."""
+    if not public_url(url):
+        return None
     try:
         req = urllib.request.Request(url, headers={**UA, "Accept": "text/html,*/*"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _OPENER.open(req, timeout=timeout) as r:
             final = r.geturl()
             ctype = r.headers.get("Content-Type", "")
             body = r.read(1_500_000).decode("utf-8", "ignore")
@@ -440,9 +471,11 @@ def _slug_title(url: str) -> str:
     return (seg[-1] if seg else host(url)).replace("-", " ").replace("_", " ").title()[:200]
 
 
-def resolve(url: str, meta: dict | None = None, fetch=fetch_page, arxiv=None) -> dict | None:
+def resolve(url: str, meta: dict | None = None, fetch=fetch_page, arxiv=None,
+            _depth: int = 0) -> dict | None:
     """Follow one X link to the article it points at. Returns a candidate stub
-    {kind, source_id, url, title, abstract, authors, secondary} or None (dropped)."""
+    {kind, source_id, url, title, abstract, authors, secondary} or None (dropped).
+    At most one hop from a news page to the lab page inside it."""
     meta = meta or {}
     aid = arxiv_id(url)
     if aid:
@@ -465,9 +498,9 @@ def resolve(url: str, meta: dict | None = None, fetch=fetch_page, arxiv=None) ->
     if cls == "skip":
         return None
     secondary = cls == "secondary"
-    if secondary:  # a news story or commentary: find the lab's own page inside it
+    if secondary and _depth == 0:  # a news story or commentary: find the lab's own page inside it
         orig = original_link(body, host(final))
-        inner = resolve(orig, None, fetch, arxiv) if orig else None
+        inner = resolve(orig, None, fetch, arxiv, _depth=1) if orig else None
         if inner:
             return inner
     info = page_info(final, body)
