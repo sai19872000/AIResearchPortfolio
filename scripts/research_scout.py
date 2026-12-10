@@ -407,7 +407,9 @@ def scout_argv(prompt: str, workdir: Path, model: str = SCOUT_MODEL) -> list[str
 
 def _run_agent(prompt: str, workdir: Path, out_name: str, timeout: int = 300) -> dict:
     workdir.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(scout_argv(prompt, workdir),
+    # The X token never reaches a gate session, even when a manual run sets it in the env.
+    env = {k: v for k, v in os.environ.items() if k != "X_BEARER_TOKEN"}
+    proc = subprocess.run(scout_argv(prompt, workdir), env=env,
                           cwd=str(ROOT), capture_output=True, text=True, timeout=timeout)
     out = workdir / out_name
     if not out.exists():
@@ -469,10 +471,13 @@ def _fence_public(text: str) -> str:
 
 def assess(c: dict, wd: Path) -> dict | None:
     tmpl = ASSESS_ANN if c["kind"] == "announcement" else ASSESS_PAPER
+    sig = dict(c["signals"])
+    if isinstance(sig.get("x"), dict):  # who shared it on X must never reach the post text
+        sig["x"] = {"sharedByWatchedAccounts": len(sig["x"].get("handles") or [])}
     prompt = tmpl.format(wd=wd.as_posix(), source=c["source"], title=c["title"],
                          authors=", ".join(c.get("authors") or [])[:300],
                          abstract=(c.get("abstract") or "(none)")[:2500],
-                         signals=json.dumps(c["signals"]))
+                         signals=json.dumps(sig))
     try:
         if knowledge is not None:
             pb = knowledge.public_block(c["title"])
@@ -735,7 +740,7 @@ def prune_scout(keep: int = int(os.environ.get("SCOUT_GEN_KEEP", "200"))) -> int
 
 # ── X (Twitter) signal source ─────────────────────────────────────────────────
 _X_KEYS = ("status", "reason", "reads", "lookups", "posts", "links", "matched", "added",
-           "dropped", "checked", "missing")
+           "dropped", "checked", "missing", "gap_h")
 
 
 def add_x(cands: list[dict], persist: bool = True, skip: bool = False) -> dict:
@@ -774,7 +779,9 @@ def x_accounts_check() -> int:
         print(f"X: {e.reason}")
         return 1
     state.setdefault("accounts", {}).update(found)
-    state["missing"] = missing
+    stamp = datetime.now().astimezone().isoformat()
+    state["missing_at"] = {**{k: v for k, v in (state.get("missing_at") or {}).items()
+                              if k not in found}, **{h.lower(): stamp for h in missing}}
     x_source.save_state(X_STATE, state)
     for h in x_source.accounts():
         a = found.get(h.lower())

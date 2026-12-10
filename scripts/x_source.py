@@ -22,7 +22,7 @@ written from, and cites, that article. The tweet is never cited, quoted or store
 Pure helpers (classify, normalize, select) are module-level so tests run offline.
 """
 from __future__ import annotations
-import html, ipaddress, json, os, re, socket, urllib.error, urllib.parse, urllib.request
+import html, ipaddress, json, os, re, socket, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -33,7 +33,10 @@ SECRETS_FILE = Path(os.environ.get("SCOUT_SECRETS_FILE",
 LOOKBACK_H = float(os.environ.get("SCOUT_X_LOOKBACK_H", "48"))
 DAILY_READ_CAP = int(os.environ.get("SCOUT_X_DAILY_CAP", "250"))
 RETAIN_DAYS = int(os.environ.get("SCOUT_X_RETAIN_DAYS", "30"))
+MISSING_RECHECK_DAYS = 7  # a handle X does not know is looked up again only weekly
 MAX_LINKS = int(os.environ.get("SCOUT_X_MAX_LINKS", "40"))  # pages fetched per run
+# Wall-clock budget for following links, so X can never push the run past its unit timeout.
+FOLLOW_BUDGET_S = float(os.environ.get("SCOUT_X_FOLLOW_BUDGET_S", "300"))
 
 # The 20 approved accounts (decision card 20261210_180953): Sai's original 7, then the 13
 # additions. LAB accounts often put the link in a reply to their own post, so their
@@ -176,14 +179,23 @@ def prune_seen(state: dict, now: datetime) -> int:
     return len(seen) - len(keep)
 
 
-def start_time(state: dict, now: datetime) -> datetime:
-    """Since the last good run, never more than LOOKBACK_H hours back."""
-    floor = now - timedelta(hours=LOOKBACK_H)
+_TWEPOCH_MS = 1288834974657
+
+
+def id_time(tid) -> datetime | None:
+    """When a post id was minted (X ids carry their creation time)."""
     try:
-        last = datetime.fromisoformat(state["last_ok"])
-        return max(last, floor)
-    except (KeyError, TypeError, ValueError):
-        return floor
+        return datetime.fromtimestamp(((int(tid) >> 22) + _TWEPOCH_MS) / 1000, tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _when(s) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(s)
+        return t if t.tzinfo else None
+    except (TypeError, ValueError):
+        return None
 
 
 # ── X API ─────────────────────────────────────────────────────────────────────
@@ -293,39 +305,66 @@ def collect(state: dict, tok: str, now: datetime | None = None, get=_x_get,
     """Read new posts from the watched accounts. Returns (links, status).
 
     links: {url: {"handles": [..], "meta": {title, description}}}.
-    status: {"status": "ok"|"partial", "reads": n, ...}; raises XError when X fails
-    before anything was read. Mutates `state` (ids, seen, last_ok on full success)."""
+    status: {"status": "ok"|"partial", "reads": n, ...}; raises XError (with .status) when
+    X fails before anything was read.
+
+    Each account keeps its own cursor (the newest post id read), sent to X as since_id, so
+    nothing already bought is bought again. Accounts read longest ago go first, so a run cut
+    short by the read cap is finished by the next one. With no fresh cursor the window starts
+    at the account's last full read, never more than LOOKBACK_H back (status gap_h names an
+    older gap that was skipped). Mutates `state`."""
     now = now or datetime.now(timezone.utc)
     handles = handles or accounts()
     prune_seen(state, now)
     pinned = state.setdefault("accounts", {})
+    missing_at = state.setdefault("missing_at", {})
     status: dict = {"status": "ok", "reads": 0, "lookups": 0, "posts": 0, "accounts": len(handles)}
-    todo = [h for h in handles if h.lower() not in pinned]
+    recheck = (now - timedelta(days=MISSING_RECHECK_DAYS)).isoformat()
+    todo = [h for h in handles
+            if h.lower() not in pinned and (missing_at.get(h.lower()) or "") < recheck]
     if todo:  # first run (or a new handle): pin by permanent id, show Sai the list once
-        found, missing = lookup_accounts(todo, tok, get)
+        try:
+            found, missing = lookup_accounts(todo, tok, get)
+        except XError as e:
+            e.status = status
+            raise
         status["lookups"] = len(todo)
         pinned.update(found)
-        state["missing"] = sorted(set(state.get("missing") or []) | set(missing))
+        for h in found:
+            missing_at.pop(h, None)
+        for h in missing:
+            missing_at[h.lower()] = now.isoformat()
         status["checked"] = [{"h": v["handle"], "name": v["name"], "verified": v["verified"]}
                              for v in found.values()]
-        status["missing"] = missing
-    since = start_time(state, now).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if missing:
+            status["missing"] = missing
+    cursors = state.setdefault("cursor", {})
+    read_at = state.setdefault("read_at", {})
+    floor = now - timedelta(hours=LOOKBACK_H)
     seen = state.setdefault("seen", {})
     links: dict[str, dict] = {}
-    for h in handles:
-        acct = pinned.get(h.lower())
-        if not acct:
-            continue
+    accts = [pinned[h.lower()] for h in handles if h.lower() in pinned]
+    accts.sort(key=lambda a: read_at.get(a["id"]) or "")  # never read / read longest ago first
+    gap_h = 0.0
+    stop = False
+    for acct in accts:
         if status["reads"] >= DAILY_READ_CAP:
             status["status"] = "partial"
             status["reason"] = f"daily read cap ({DAILY_READ_CAP}) reached"
             break
-        lab = is_lab(h)
-        params = {"max_results": 100, "start_time": since,
+        lab = is_lab(acct["handle"])
+        params = {"max_results": 100,
                   "exclude": "retweets" if lab else "retweets,replies",
                   "tweet.fields": "created_at,entities,referenced_tweets,in_reply_to_user_id,author_id",
                   "expansions": "referenced_tweets.id"}
-        token_next = None
+        cur, last = cursors.get(acct["id"]), _when(read_at.get(acct["id"]))
+        if cur and (id_time(cur) or floor) > floor:
+            params["since_id"] = cur
+        else:
+            if last and last < floor:
+                gap_h = max(gap_h, (floor - last).total_seconds() / 3600)
+            params["start_time"] = max(last or floor, floor).strftime("%Y-%m-%dT%H:%M:%SZ")
+        newest, complete, token_next = None, False, None
         while True:
             if token_next:
                 params["pagination_token"] = token_next
@@ -333,10 +372,14 @@ def collect(state: dict, tok: str, now: datetime | None = None, get=_x_get,
                 r = get(f"/users/{acct['id']}/tweets", params, tok)
             except XError as e:
                 if status["reads"] == 0 and not links:
+                    e.status = status
                     raise
                 status["status"] = "partial"
                 status["reason"] = e.reason
-                return links, status
+                stop = True
+                break
+            meta = r.get("meta") or {}
+            newest = newest or meta.get("newest_id")  # pages run newest first
             data = r.get("data") or []
             quoted = {str(q["id"]): q for q in (r.get("includes") or {}).get("tweets") or []}
             status["reads"] += len(data) + len(quoted)
@@ -348,16 +391,27 @@ def collect(state: dict, tok: str, now: datetime | None = None, get=_x_get,
                 if not keep_post(t, lab):
                     continue
                 status["posts"] += 1
-                meta = link_meta(t, quoted)
+                lmeta = link_meta(t, quoted)
                 for url in post_links(t, quoted):
-                    e = links.setdefault(url, {"handles": [], "meta": meta.get(url) or {}})
+                    e = links.setdefault(url, {"handles": [], "meta": lmeta.get(url) or {}})
                     if acct["handle"] not in e["handles"]:
                         e["handles"].append(acct["handle"])
-            token_next = (r.get("meta") or {}).get("next_token")
-            if not token_next or status["reads"] >= DAILY_READ_CAP:
+            token_next = meta.get("next_token")
+            if not token_next:
+                complete = True
                 break
+            if status["reads"] >= DAILY_READ_CAP:
+                break
+        if complete:  # only a fully read account moves its cursor
+            if newest:
+                cursors[acct["id"]] = str(newest)
+            read_at[acct["id"]] = now.isoformat()
+        if stop:
+            break
     if status["status"] == "ok":
         state["last_ok"] = now.isoformat()
+    if gap_h >= 1:
+        status["gap_h"] = round(gap_h)
     status["links"] = len(links)
     return links, status
 
@@ -396,8 +450,13 @@ class _PublicOnly(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_PublicOnly)
 
 
-def fetch_page(url: str, timeout: int = 20) -> tuple[str, str] | None:
-    """(final_url, html) or None when the page cannot be opened as an article."""
+BLOCKED = "blocked"
+
+
+def fetch_page(url: str, timeout: int = 20):
+    """(final_url, html); BLOCKED for a bot wall (HTTP 403/429/503 or a challenge page);
+    None when the page cannot be opened as an article (dead link, DNS or connection
+    failure, a redirect to a login page, not HTML)."""
     if not public_url(url):
         return None
     try:
@@ -406,35 +465,60 @@ def fetch_page(url: str, timeout: int = 20) -> tuple[str, str] | None:
             final = r.geturl()
             ctype = r.headers.get("Content-Type", "")
             body = r.read(1_500_000).decode("utf-8", "ignore")
+    except urllib.error.HTTPError as e:
+        return BLOCKED if e.code in (403, 429, 503) else None
     except Exception:
         return None
-    if "html" not in ctype.lower() and not body.lstrip().startswith("<"):
+    if _LOGIN.search(urllib.parse.urlsplit(final).path):
         return None
-    low = body[:20000].lower()
-    if any(m in low for m in _CHALLENGE) or _LOGIN.search(urllib.parse.urlsplit(final).path):
+    if any(m in body[:20000].lower() for m in _CHALLENGE):
+        return BLOCKED
+    if "html" not in ctype.lower() and not body.lstrip().startswith("<"):
         return None
     return final, body
 
 
+# Page parsing is linear: every pattern is bounded and only the head of the page is read
+# for metadata, so a hostile or huge page cannot stall the morning run.
+_HEAD = 262_144
+_TAG = {t: re.compile(rf"<{t}\b[^>]{{0,2000}}>", re.I) for t in ("meta", "link")}
+_ATTR = re.compile(r"""([a-zA-Z_:][-a-zA-Z0-9_:.]{0,60})\s*=\s*(?:"([^"]{0,2000})"|'([^']{0,2000})')""")
+_TITLE = re.compile(r"<title\b[^>]{0,500}>([^<]{0,1000})</title", re.I)
+
+
+def _attrs(tag: str) -> dict:
+    return {m.group(1).lower(): m.group(2) if m.group(2) is not None else m.group(3)
+            for m in _ATTR.finditer(tag)}
+
+
 def _meta(body: str, *names: str) -> str:
+    found = {}
+    for m in _TAG["meta"].finditer(body[:_HEAD]):
+        a = _attrs(m.group(0))
+        key = (a.get("property") or a.get("name") or "").lower()
+        if key and key not in found and (a.get("content") or "").strip():
+            found[key] = a["content"]
     for n in names:
-        m = (re.search(rf'<meta[^>]+(?:property|name)=["\']{re.escape(n)}["\'][^>]*content=["\']([^"\']*)', body, re.I)
-             or re.search(rf'<meta[^>]+content=["\']([^"\']*)["\'][^>]*(?:property|name)=["\']{re.escape(n)}["\']', body, re.I))
-        if m and m.group(1).strip():
-            return html.unescape(m.group(1)).strip()
+        if found.get(n):
+            return html.unescape(found[n]).strip()
+    return ""
+
+
+def _canonical(body: str) -> str:
+    for m in _TAG["link"].finditer(body[:_HEAD]):
+        a = _attrs(m.group(0))
+        if "canonical" in (a.get("rel") or "").lower().split() and a.get("href"):
+            return a["href"]
     return ""
 
 
 def page_info(final: str, body: str) -> dict:
     title = _meta(body, "og:title", "twitter:title")
     if not title:
-        m = re.search(r"(?is)<title[^>]*>(.*?)</title>", body)
+        m = _TITLE.search(body[:_HEAD])
         title = html.unescape(re.sub(r"\s+", " ", m.group(1))).strip() if m else ""
     desc = _meta(body, "og:description", "description", "twitter:description")
-    canon = _meta(body, "og:url")
-    m = re.search(r'<link[^>]+rel=["\']canonical["\'][^>]*href=["\']([^"\']+)', body, re.I)
-    if m:
-        canon = m.group(1)
+    canon = _canonical(body) or _meta(body, "og:url")
     url = canon if canon.startswith("http") and host(canon) == host(final) else final
     return {"url": url, "title": title[:300], "abstract": desc[:1200]}
 
@@ -448,8 +532,11 @@ def original_link(body: str, page_host: str) -> str | None:
     """In a news/commentary page, the first link (document order) into a lab's own page
     or a paper; navigation and home links are ignored. Reads the <article> when the page
     has one, so header/footer links do not win."""
-    art = re.search(r"(?is)<article\b.*?</article>", body)
-    for m in re.finditer(r'href=["\'](https?://[^"\'#\s]+)', art.group(0) if art else body):
+    low = body.lower()
+    i = low.find("<article")
+    j = low.find("</article>", i) if i >= 0 else -1
+    scope = body[i:j] if 0 <= i < j else body
+    for m in re.finditer(r'href=["\'](https?://[^"\'#\s]{1,2000})', scope):
         u = html.unescape(m.group(1))
         h = host(u)
         if not h or h == page_host:
@@ -481,10 +568,11 @@ def resolve(url: str, meta: dict | None = None, fetch=fetch_page, arxiv=None,
     if aid:
         return _arxiv_stub(aid, arxiv)
     got = fetch(url)
-    if not got:
-        # A lab's own page behind a bot wall still names a real article: keep it, titled
-        # from X's link card or the URL. Anything else that cannot be opened is dropped.
-        if link_class(url) == "primary" and (meta.get("title") or _slug_title(url)):
+    if not isinstance(got, tuple):
+        # A lab's own page behind a bot wall (openai.com answers scripts with a challenge)
+        # still names a real article: keep it, titled from X's link card or the URL. A dead
+        # link, a login wall or anything else that cannot be opened is dropped.
+        if got == BLOCKED and link_class(url) == "primary" and (meta.get("title") or _slug_title(url)):
             return {"kind": "announcement", "source_id": norm_url(url), "url": url,
                     "title": meta.get("title") or _slug_title(url),
                     "abstract": (meta.get("description") or "")[:1200], "authors": [],
@@ -544,11 +632,19 @@ def arxiv_lookup(aid: str) -> dict | None:
 
 
 # ── merge into the scout's candidate list ─────────────────────────────────────
-def merge(cands: list[dict], links: dict, resolve_fn=resolve, max_links: int = MAX_LINKS) -> dict:
+def _title_key(title) -> str:
+    """Same article under two URLs: match on the title (long titles only, so a generic
+    'Blog' or 'News' page title never merges two different picks)."""
+    k = re.sub(r"[^a-z0-9]+", "-", str(title or "").lower()).strip("-")[:70]
+    return k if len(k) >= 16 else ""
+
+def merge(cands: list[dict], links: dict, resolve_fn=resolve, max_links: int = MAX_LINKS,
+          budget_s: float | None = None, clock=time.monotonic) -> dict:
     """Attach X signal to matching feed candidates; add new candidates for articles the
     feeds did not have. signals.x = {"handles": [...], "secondary": bool}. Mutates
     `cands`. Returns counts."""
     by_key = {cand_key(c): c for c in cands}
+    by_title = {_title_key(c.get("title")): c for c in cands if _title_key(c.get("title"))}
     stats = {"matched": 0, "added": 0, "dropped": 0, "fetched": 0}
 
     def attach(c, handles, secondary=False):
@@ -560,13 +656,14 @@ def merge(cands: list[dict], links: dict, resolve_fn=resolve, max_links: int = M
 
     # most-shared links first, so the fetch budget goes to the strongest signal
     ordered = sorted(links.items(), key=lambda kv: len(kv[1]["handles"]), reverse=True)
+    deadline = clock() + (FOLLOW_BUDGET_S if budget_s is None else budget_s)
     for url, info in ordered:
         hit = by_key.get(norm_url(url))
         if hit:
             attach(hit, info["handles"])
             stats["matched"] += 1
             continue
-        if stats["fetched"] >= max_links:
+        if stats["fetched"] >= max_links or clock() >= deadline:
             stats["dropped"] += 1
             continue
         stats["fetched"] += 1
@@ -575,7 +672,7 @@ def merge(cands: list[dict], links: dict, resolve_fn=resolve, max_links: int = M
             stats["dropped"] += 1
             continue
         key = stub["source_id"] if stub["source_id"].startswith("arxiv:") else norm_url(stub["url"])
-        hit = by_key.get(key)
+        hit = by_key.get(key) or by_title.get(_title_key(stub.get("title")))
         if hit:
             attach(hit, info["handles"], stub.get("secondary"))
             stats["matched"] += 1
@@ -586,6 +683,8 @@ def merge(cands: list[dict], links: dict, resolve_fn=resolve, max_links: int = M
         attach(c, info["handles"], stub.get("secondary"))
         cands.append(c)
         by_key[key] = c
+        if _title_key(c["title"]):
+            by_title[_title_key(c["title"])] = c
         stats["added"] += 1
     return stats
 
@@ -605,7 +704,9 @@ def run(cands: list[dict], state_path: Path, now: datetime | None = None, get=_x
         links, status = collect(state, tok, now, get)
     except XError as e:
         save(state_path, state)  # keep pinned ids / pruned seen ids
-        return {"status": "skipped", "reason": e.reason}
+        first = {k: v for k, v in (getattr(e, "status", None) or {}).items()
+                 if k in ("checked", "missing")}  # the first run's account list still shows
+        return {"status": "skipped", "reason": e.reason, **first}
     except Exception as e:  # never let X take the free feeds down
         return {"status": "skipped", "reason": f"X reader error ({type(e).__name__})"}
     try:

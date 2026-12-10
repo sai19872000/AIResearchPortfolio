@@ -279,7 +279,7 @@ _awaiting_sync: set[str] = set()
 _initial_sync_done = False
 
 
-def notify_ready_drafts(db):
+def notify_ready_drafts(db, now: datetime | None = None):
     for d in _where_eq(db.collection("blogPosts"), "published", False).stream():
         p = d.to_dict()
         if p.get("published") or p.get("generatedBy") != "watcher":
@@ -290,7 +290,7 @@ def notify_ready_drafts(db):
                 _awaiting_sync.add(slug)
             continue
         scout = _scout_for_request(db, p.get("genRequestId"))
-        if _digest_held(scout):
+        if _digest_held(scout, now):
             continue  # this morning's combined card will carry it
         body = _draft_card(p, scout)
         img = _draft_image(p)
@@ -647,9 +647,17 @@ def _run_key(c: dict | None) -> str | None:
     return at if isinstance(at, str) and at else None
 
 
-def _digest_held(c: dict | None) -> bool:
-    """A scout draft waits for its run's combined card (instead of its own card)."""
-    return bool(DIGEST and c and _run_key(c) and not c.get("digestSent"))
+def _digest_held(c: dict | None, now: datetime | None = None) -> bool:
+    """A scout draft waits for its run's combined card (instead of its own card) -- but
+    never for ever: 30 minutes past the card's own wait limit it goes out alone, so a card
+    that keeps failing cannot hide a draft."""
+    if not (DIGEST and c and _run_key(c) and not c.get("digestSent")):
+        return False
+    t = _iso(c.get("createdAt"))
+    if t is None:
+        return True
+    now = now or datetime.now().astimezone()
+    return (now - t).total_seconds() / 60 < DIGEST_WAIT_MIN + 30
 
 
 def _iso(s) -> datetime | None:
@@ -677,6 +685,9 @@ def _x_notice(x: dict | None) -> list[str]:
                    "The other sources ran as usual.")
     elif x.get("status") == "partial" and x.get("reason"):
         out.append(f"⚠️ X only partly read: {html.escape(str(x['reason']))}.")
+    if x.get("gap_h"):
+        out.append(f"⚠️ X had not been read for about {int(x['gap_h']) + 48} hours; "
+                   "posts older than 48 hours were skipped.")
     checked = x.get("checked") or []
     if checked:
         rows = [f"@{html.escape(str(a.get('h')))}"

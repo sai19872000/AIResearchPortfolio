@@ -28,8 +28,8 @@ else); the morning card lists each handle with its real name and whether X verif
 
 ## Token
 Read from `X_BEARER_TOKEN` in the environment, else that one key from
-`~/.auracle/secrets.env`. The token is never put into the process environment, so the gate's
-claude sessions never see it. Save it on the server with (asks without echoing):
+`~/.auracle/secrets.env`. The scout never puts it into its own environment, and it strips
+`X_BEARER_TOKEN` from the environment of the gate's claude sessions, so they never see it. Save it on the server with (asks without echoing):
 
     read -rsp 'X token: ' T && sed -i '/^X_BEARER_TOKEN=/d' ~/.auracle/secrets.env && printf 'X_BEARER_TOKEN=%s\n' "$T" >> ~/.auracle/secrets.env && chmod 600 ~/.auracle/secrets.env && unset T && echo saved
 
@@ -37,13 +37,24 @@ claude sessions never see it. Save it on the server with (asks without echoing):
 - **No token:** X is skipped silently; arXiv, Hugging Face and the lab feeds run as before.
 - **X fails** (credit used up, monthly limit reached, token revoked, outage): X is skipped for
   that run and the morning card says so in one line. The next good run catches up, never more
-  than 48 hours back (`SCOUT_X_LOOKBACK_H`).
+  than 48 hours back (`SCOUT_X_LOOKBACK_H`); the card names a longer gap that was skipped.
+- **Nothing is bought twice:** each account keeps a cursor (the newest post read) that is sent
+  to X, and accounts read longest ago go first, so a run cut short by the read cap is finished
+  by the next one.
+- **Links that cannot be opened are dropped** (dead link, DNS failure, login wall). One
+  exception: a lab's own page (openai.com and the like) that answers with a bot wall (HTTP
+  403/429/503 or a challenge page) is kept, titled from X's link card or the URL, because the
+  labs block scripts but the article is real.
 - **Spend guard:** at most 250 posts read per run (`SCOUT_X_DAILY_CAP`), at most 40 links
   opened per run (`SCOUT_X_MAX_LINKS`). X's own monthly limit is the hard stop.
+- **Time guard:** following links stops after 300 seconds (`SCOUT_X_FOLLOW_BUDGET_S`), and
+  pages are parsed with bounded patterns on their first 256 KB, so a slow or hostile page
+  cannot push the run past its 30-minute limit.
 
 ## What is stored
-`.gen/scout/x_state.json` (gitignored, local to the server): pinned account ids, the last good
-run time, and post ids seen in the last 30 days (`SCOUT_X_RETAIN_DAYS`), so a post is never
+`.gen/scout/x_state.json` (gitignored, local to the server): pinned account ids with their
+public handles and display names, a cursor and last read time per account, handles X did
+not know (re-checked weekly), and post ids seen in the last 30 days (`SCOUT_X_RETAIN_DAYS`), so a post is never
 picked twice. No post text. On the picks in Firestore: the X handles that shared the article.
 A dry run (`--dry-run`) reads X for real but records nothing.
 
