@@ -18,6 +18,7 @@ Secret Manager. Run as a local systemd --user service.
 """
 from __future__ import annotations
 import hashlib, hmac, html, json, os, re, subprocess, sys, time, urllib.parse, urllib.request
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -205,6 +206,21 @@ def _draft_image(post: dict) -> str | None:
 _PRIVACY_LINE = "⚠️ possible private text - check the draft\n"
 
 
+def _run_line(c: dict | None) -> str:
+    """'🕕 Scout run: Thu 11 Dec 2026, 6:00 AM EST (scheduled)' — the run a pick came
+    from, so every card says which morning's sweep it belongs to. Old picks without
+    the field get no line."""
+    r = (c or {}).get("scoutRun") or {}
+    try:
+        t = datetime.fromisoformat(r["at"])
+    except (KeyError, TypeError, ValueError):
+        return ""
+    when = f"{t:%a} {t.day} {t:%b %Y}, {t.hour % 12 or 12}:{t:%M} {'AM' if t.hour < 12 else 'PM'}"
+    tz = f" {r['tz']}" if r.get("tz") else ""
+    kind = "scheduled" if r.get("scheduled") else "manual run"
+    return f"🕕 Scout run: {html.escape(when + tz)} ({kind})\n"
+
+
 def _scout_line(c: dict | None, p: dict) -> str:
     """For a draft made from a scout pick: say so, keep the thin-day warning the
     old Draft-this card carried, and link the original source."""
@@ -218,7 +234,7 @@ def _scout_line(c: dict | None, p: dict) -> str:
     src = p.get("sourceUrl") or c.get("url")
     if src:
         line += f" · <a href=\"{html.escape(src, quote=True)}\">source</a>"
-    return line + "\n"
+    return line + "\n" + _run_line(c)
 
 
 def _draft_card(p: dict, scout: dict | None = None) -> str:
@@ -406,7 +422,8 @@ def _research_card(c: dict) -> str:
     why = (v.get("whyItMatters") or v.get("summary") or "").strip()
     watch = (v.get("watchOut") or "").strip()
     sub = " · ⚠️ <i>below bar (thin day — top pick)</i>" if (c.get("belowBar") or v.get("belowBar")) else ""
-    lines = [f"{badge} · <i>scout pick</i>{sub}",
+    run = _run_line(c).rstrip("\n")
+    lines = [f"{badge} · <i>scout pick</i>{sub}", *([run] if run else []),
              f"<b>{html.escape((c.get('title') or '')[:160])}</b>", ""]
     if why:
         lines += [html.escape(why[:460]), ""]
@@ -516,7 +533,7 @@ def notify_failed_scout_drafts(db):
         title = html.escape((c.get("title") or "")[:160])
         err = html.escape(((r or {}).get("error") or "request missing")[:160])
         src = html.escape(c.get("url") or "", quote=True)
-        res = send(f"⚠️ <b>Couldn't draft</b> — {title}\n<i>{err}</i>\n"
+        res = send(f"⚠️ <b>Couldn't draft</b> — {title}\n<i>{err}</i>\n{_run_line(c)}"
                    f"🔗 <a href=\"{src}\">original source</a>", reply_markup=_failed_kbd(d.id))
         mid = (res.get("result") or {}).get("message_id")
         if mid is None:

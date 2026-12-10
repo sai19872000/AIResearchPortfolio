@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """research_scout.py — proactive research/announcement scout for the blogger.
 
-Daily one-shot. Discovers new AI/ML research (arXiv, Hugging Face Daily Papers)
+Daily one-shot (06:00 local, SCOUT_RUN_AT). Discovers new AI/ML research (arXiv, Hugging Face Daily Papers)
 and big-lab announcements (OpenAI, Anthropic, Google, DeepMind, Meta, Mistral,
 Hugging Face, Microsoft Research), runs a FUNNEL —
 cheap signal prefilter, then a deep multi-agent gate (assessor + adversarial
@@ -19,6 +19,7 @@ talks to auracle-prod-311 (same as the watcher).
 """
 from __future__ import annotations
 import argparse, html, json, os, re, subprocess, sys, time, urllib.parse, urllib.request
+from datetime import datetime, timedelta
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -48,8 +49,12 @@ SKEPTIC_TOP = int(os.environ.get("SCOUT_SKEPTIC_TOP", "3"))
 MAX_RECS = int(os.environ.get("SCOUT_MAX_RECS", "3"))
 # Always surface at least this many picks for Sai to review. Threshold-first: bar-clearing
 # recommendations win; on a thin day we backfill with the top sub-bar finalists (flagged
-# belowBar) so the 8am sweep is never silent. Set 0 to restore strict quality-or-nothing.
+# belowBar) so the morning sweep is never silent. Set 0 to restore strict quality-or-nothing.
 DAILY_FLOOR = int(os.environ.get("SCOUT_DAILY_FLOOR", "2"))
+# The daily slot the timer fires at (local time, HH:MM). install_research_scout.sh builds
+# the timer from the same value, and the bot prints the slot on every scout draft card.
+SCOUT_RUN_AT = os.environ.get("SCOUT_RUN_AT", "06:00")
+SLOT_GRACE_H = 3  # a start this many hours after the slot still counts as that slot's run
 
 # Niche relevance (broader AI/ML): high-weight core terms + adjacent terms.
 KW_CORE = ["agent", "agentic", "llm", "language model", "multi-agent", "tool use",
@@ -78,6 +83,24 @@ def _db():
 def _now() -> str:
     return subprocess.run(["date", "-u", "+%Y-%m-%dT%H:%M:%S.000Z"],
                           capture_output=True, text=True).stdout.strip()
+
+
+def run_slot(started: datetime | None = None, at: str = SCOUT_RUN_AT) -> dict:
+    """Which run produced today's picks: the day's scheduled slot when the start falls
+    inside [slot, slot + SLOT_GRACE_H], else a manual run at the actual start time.
+    `at` is ISO with the UTC offset, `tz` the zone abbreviation. A naive or missing start
+    is read as host-local time; an aware start keeps its own zone (tests run in any TZ)."""
+    started = started or datetime.now()
+    if started.tzinfo is None:
+        started = started.astimezone()
+    try:
+        hh, mm = (int(x) for x in at.split(":"))
+        slot = started.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    except ValueError:
+        slot = None
+    scheduled = slot is not None and timedelta(0) <= started - slot <= timedelta(hours=SLOT_GRACE_H)
+    return {"at": (slot if scheduled else started).isoformat(timespec="minutes"),
+            "tz": started.tzname() or "", "scheduled": scheduled}
 
 
 def _cid(source_id: str) -> str:
@@ -662,8 +685,9 @@ def gate(papers: list[dict], anns: list[dict]) -> list[dict]:
 
 
 # ── write recommendations ─────────────────────────────────────────────────────
-def write_recs(db, recs: list[dict], dry: bool) -> None:
+def write_recs(db, recs: list[dict], dry: bool, run: dict | None = None) -> None:
     now = _now()
+    run = run or run_slot()
     for c in recs:
         doc = {
             "kind": c["kind"], "source": c["source"], "source_id": c["source_id"],
@@ -672,7 +696,7 @@ def write_recs(db, recs: list[dict], dry: bool) -> None:
             "prefilterScore": c.get("prefilterScore"), "verdict": c["verdict"],
             "belowBar": bool(c["verdict"].get("belowBar")),
             "status": "recommended", "notified": False,
-            "tgKey": _cid(c["source_id"]), "createdAt": now,
+            "tgKey": _cid(c["source_id"]), "createdAt": now, "scoutRun": run,
         }
         tag = "floor pick (below bar)" if c["verdict"].get("belowBar") else "recommended"
         if dry:
@@ -706,6 +730,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-gate", action="store_true", help="prefilter only (debug)")
     args = ap.parse_args()
+    run = run_slot()  # taken at start: a long gate must not push the run out of its slot
+    print(f"scout run: {run['at']} {run['tz']} ({'scheduled' if run['scheduled'] else 'manual'})")
 
     db = None if args.dry_run else _db()
     if args.dry_run:  # still need a db for dedup unless skipped
@@ -730,7 +756,7 @@ def main():
     floor_n = sum(1 for c in recs if c["verdict"].get("belowBar"))
     print(f"→ {len(recs)} pick(s) for review "
           f"({len(recs) - floor_n} cleared the bar, {floor_n} floor backfill)")
-    write_recs(db, recs, args.dry_run)
+    write_recs(db, recs, args.dry_run, run)
     if not args.dry_run:
         # n_recommendations == 0 with exit 0 is the silent-failure shape the
         # factory could not see before: record it explicitly.
