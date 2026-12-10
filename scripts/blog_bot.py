@@ -13,6 +13,12 @@ Scout picks are ONE tap: each recommendation is drafted straight away (no
 Publish / Reject. If a draft fails, a card offers Try again / Skip.
 SCOUT_AUTO_DRAFT=0 restores the old two-tap flow (Draft this, then Publish).
 
+One card per morning (SCOUT_DIGEST, default on): a scout run's drafts are held until
+every pick from that run is drafted, then sent together as ONE card headed by the run's
+date and time, with Publish / Reject buttons per draft. A draft that is still not ready
+SCOUT_DIGEST_WAIT_MIN minutes after the run is left out and arrives on its own card
+later. SCOUT_DIGEST=0 restores one card per draft.
+
 Locked to one chat id. Token + chat id + the preview HMAC secret come from
 Secret Manager. Run as a local systemd --user service.
 """
@@ -34,6 +40,9 @@ SITE = os.environ.get("SITE_BASE_URL", "https://saiteja.ai")
 URL_RE = re.compile(r"https?://[^\s)>\]]+")
 # One-tap scout flow: draft every recommendation without asking first.
 AUTO_DRAFT = os.environ.get("SCOUT_AUTO_DRAFT", "1").strip() != "0"
+# One combined card per scout run (only meaningful in the one-tap flow).
+DIGEST = AUTO_DRAFT and os.environ.get("SCOUT_DIGEST", "1").strip() != "0"
+DIGEST_WAIT_MIN = float(os.environ.get("SCOUT_DIGEST_WAIT_MIN", "150"))
 
 
 def _secret(name: str) -> str:
@@ -221,6 +230,20 @@ def _run_line(c: dict | None) -> str:
     return f"🕕 Scout run: {html.escape(when + tz)} ({kind})\n"
 
 
+def _x_bits(c: dict | None) -> list[str]:
+    """'via X: @sama, @OpenAI' (+ 'secondary source' when no lab page was found behind
+    a news link). The pick is the linked article; the handles are only who shared it."""
+    x = ((c or {}).get("signals") or {}).get("x") or {}
+    hs = [h for h in (x.get("handles") or []) if isinstance(h, str)]
+    if not hs:
+        return []
+    shown = ", ".join("@" + h for h in hs[:4]) + (f" +{len(hs) - 4}" if len(hs) > 4 else "")
+    bits = [f"via X: {html.escape(shown)}"]
+    if x.get("secondary"):
+        bits.append("⚠️ secondary source")
+    return bits
+
+
 def _scout_line(c: dict | None, p: dict) -> str:
     """For a draft made from a scout pick: say so, keep the thin-day warning the
     old Draft-this card carried, and link the original source."""
@@ -230,6 +253,7 @@ def _scout_line(c: dict | None, p: dict) -> str:
     bits = ["📣 scout pick · announcement" if c.get("kind") == "announcement" else "📄 scout pick"]
     if c.get("belowBar") or v.get("belowBar"):
         bits.append("⚠️ below bar (thin day)")
+    bits += _x_bits(c)
     line = " · ".join(bits)
     src = p.get("sourceUrl") or c.get("url")
     if src:
@@ -265,7 +289,10 @@ def notify_ready_drafts(db):
             if p.get("tgMessageId") and not p.get("tgSynced"):
                 _awaiting_sync.add(slug)
             continue
-        body = _draft_card(p, _scout_for_request(db, p.get("genRequestId")))
+        scout = _scout_for_request(db, p.get("genRequestId"))
+        if _digest_held(scout):
+            continue  # this morning's combined card will carry it
+        body = _draft_card(p, scout)
         img = _draft_image(p)
         res = (tg("sendPhoto", chat_id=CHAT_ID, photo=img, caption=body,
                   parse_mode="HTML", reply_markup=kbd(slug)) if img else None)
@@ -309,6 +336,20 @@ def handle_caption_edit(reply: dict, new_text: str, db=None) -> bool:
     doc = _find_by_message_id(db, reply.get("message_id"))
     if not doc:
         return False
+    if doc.to_dict().get("tgDigest"):
+        # The morning card carries several drafts: "2 New caption" picks draft 2.
+        m = re.match(r"\s*#?(\d{1,2})\s*[.:)\-–—]?\s+(\S.*)", new_text, re.S)
+        if not m:
+            send("This card has several drafts. Start your reply with the draft number, "
+                 "for example: <code>2 New caption text</code>")
+            return True
+        q = _where_eq(_where_eq(db.collection("blogPosts"), "tgMessageId", reply.get("message_id")),
+                      "tgDigestN", int(m.group(1)))
+        doc = next(iter(q.limit(1).stream()), None)
+        if not doc:
+            send(f"There is no draft {int(m.group(1))} on that card (or it was rejected).")
+            return True
+        new_text = m.group(2).strip()
     p = doc.to_dict()
     slug = p["slug"]
     if p.get("linkedinPostId"):
@@ -360,7 +401,7 @@ def handle_callback(cb: dict, db):
             doc.reference.update({"published": True, "publishedAt": now, "updatedAt": now, "tgSynced": True})
             _awaiting_sync.discard(p["slug"])
             tg("answerCallbackQuery", callback_query_id=cid, text="published ✓")
-            _edit_status(mid, p, "✅ <b>Published</b> — posting to LinkedIn shortly.")
+            _card_status(db, mid, p, "✅ <b>Published</b> — posting to LinkedIn shortly.")
             _record_knowledge_publish(p, now)
             _record_scout_decision(db, p, "published")
     elif action == "r":
@@ -368,7 +409,16 @@ def handle_callback(cb: dict, db):
         doc.reference.delete()
         _awaiting_sync.discard(p["slug"])
         tg("answerCallbackQuery", callback_query_id=cid, text="rejected")
-        _edit_status(mid, p, "🗑 <b>Rejected</b> — draft discarded.")
+        _card_status(db, mid, p, "🗑 <b>Rejected</b> — draft discarded.")
+
+
+def _card_status(db, mid, post, status_html: str):
+    """Show a decision on the draft's card. A draft on the morning card shares that
+    message with the others, so the whole card is redrawn instead."""
+    if post.get("tgDigest") and db is not None:
+        _refresh_digest(db, post["tgDigest"])
+        return
+    _edit_status(mid, post, status_html)
 
 
 def _edit_status(mid, post, status_html: str):
@@ -390,7 +440,7 @@ def _edit_status(mid, post, status_html: str):
 def _sync_one_published(d, db=None) -> None:
     p = d.to_dict()
     if p.get("tgNotified") and p.get("tgMessageId") and p.get("published") and not p.get("tgSynced"):
-        _edit_status(p["tgMessageId"], p, "✅ <b>Published</b> from the website.")
+        _card_status(db, p["tgMessageId"], p, "✅ <b>Published</b> from the website.")
         d.reference.update({"tgSynced": True})
         _record_knowledge_publish(p, p.get("publishedAt") or _now())
         if db is not None:
@@ -422,6 +472,7 @@ def _research_card(c: dict) -> str:
     why = (v.get("whyItMatters") or v.get("summary") or "").strip()
     watch = (v.get("watchOut") or "").strip()
     sub = " · ⚠️ <i>below bar (thin day — top pick)</i>" if (c.get("belowBar") or v.get("belowBar")) else ""
+    sub += "".join(" · " + b for b in _x_bits(c))
     run = _run_line(c).rstrip("\n")
     lines = [f"{badge} · <i>scout pick</i>{sub}", *([run] if run else []),
              f"<b>{html.escape((c.get('title') or '')[:160])}</b>", ""]
@@ -590,6 +641,230 @@ def handle_research_callback(db, action, key, cid):
         _edit_research_status(mid, f"✕ <b>Skipped</b> — {title}")
 
 
+# ---- one combined card per scout run --------------------------------------
+def _run_key(c: dict | None) -> str | None:
+    at = ((c or {}).get("scoutRun") or {}).get("at")
+    return at if isinstance(at, str) and at else None
+
+
+def _digest_held(c: dict | None) -> bool:
+    """A scout draft waits for its run's combined card (instead of its own card)."""
+    return bool(DIGEST and c and _run_key(c) and not c.get("digestSent"))
+
+
+def _iso(s) -> datetime | None:
+    try:
+        t = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        return t if t.tzinfo else t.astimezone()
+    except (TypeError, ValueError):
+        return None
+
+
+def _post_for_request(db, rid):
+    if not rid:
+        return None
+    for d in _where_eq(db.collection("blogPosts"), "genRequestId", rid).limit(1).stream():
+        return d
+    return None
+
+
+def _x_notice(x: dict | None) -> list[str]:
+    """What the card says about X this run: nothing when it ran fine or is not set up."""
+    x = x or {}
+    out = []
+    if x.get("status") == "skipped":
+        out.append(f"⚠️ X skipped this run: {html.escape(str(x.get('reason') or 'unknown error'))}. "
+                   "The other sources ran as usual.")
+    elif x.get("status") == "partial" and x.get("reason"):
+        out.append(f"⚠️ X only partly read: {html.escape(str(x['reason']))}.")
+    checked = x.get("checked") or []
+    if checked:
+        rows = [f"@{html.escape(str(a.get('h')))}"
+                + (f" = {html.escape(str(a['name']))}" if a.get("name") else "")
+                + (" ✓" if a.get("verified") else "") for a in checked[:25]]
+        out.append("🔎 X accounts checked (first run): " + "; ".join(rows) + ". "
+                   "✓ = verified by X.")
+    if x.get("checked_n"):
+        out.append(f"🔎 {x['checked_n']} X accounts checked and pinned (first run).")
+    if x.get("missing"):
+        out.append("⚠️ Not found on X: " + ", ".join("@" + html.escape(str(h)) for h in x["missing"][:10]))
+    return out
+
+
+def _tg_len(text: str) -> int:
+    """Length as Telegram counts it: visible text after HTML parsing, in UTF-16 units."""
+    vis = html.unescape(re.sub(r"<[^>]+>", "", text))
+    return len(vis.encode("utf-16-le")) // 2
+
+
+def _digest_text(dg: dict, states: dict | None = None, compact: int = 0) -> str:
+    """The combined card. states: {slug: 'published'|'rejected'} for decided drafts.
+    Telegram's text limit is 4096: an over-long card is redrawn more compactly (level 1:
+    no summaries, account handles only; level 2: account count only) rather than cut,
+    since a cut can split an HTML tag."""
+    states = states or {}
+    head = _run_line({"scoutRun": dg.get("run") or {}}).rstrip("\n")
+    n = len(dg.get("items") or [])
+    lines = [head] if head else []
+    lines.append(f"<b>Morning picks: {n} draft{'s' if n != 1 else ''}</b>")
+    x = dict((dg.get("run") or {}).get("x") or {})
+    if compact and x.get("checked"):
+        x["checked"] = [{"h": a.get("h"), "verified": a.get("verified")}
+                        for a in x["checked"]]
+    if compact >= 2 and x.get("checked"):
+        x["checked_n"], x["checked"] = len(x["checked"]), []
+    lines += _x_notice(x)
+    if dg.get("failed"):
+        lines.append(f"⚠️ {dg['failed']} pick{'s' if dg['failed'] != 1 else ''} could not be drafted; "
+                     "a separate card offers Try again.")
+    for it in dg.get("items") or []:
+        badge = "📣" if it.get("kind") == "announcement" else "📄"
+        bits = list(it.get("bits") or [])
+        st = states.get(it["slug"])
+        status = {"published": "✅ <b>Published</b> — posting to LinkedIn shortly.",
+                  "rejected": "🗑 <b>Rejected</b> — draft discarded."}.get(st, "")
+        block = [f"\n<b>{it['n']}.</b> {badge} <b>{html.escape((it.get('title') or '')[:140])}</b>"]
+        if not st and not compact and it.get("summary"):
+            block.append(html.escape(it["summary"][:180]))
+        if bits:
+            block.append(" · ".join(bits))
+        links = []
+        if it.get("src"):
+            links.append(f"🔗 <a href=\"{html.escape(it['src'], quote=True)}\">source</a>")
+        if not st:
+            links.append(f"📖 <a href=\"{preview_url(it['slug'])}\">read the full draft</a>")
+        block.append(" · ".join(links))
+        if status:
+            block.append(status)
+        lines.append("\n".join(b for b in block if b))
+    if any(it["slug"] not in states for it in dg.get("items") or []):
+        lines.append("\nTap Publish or Reject for each draft. To rewrite a caption, reply to this "
+                     "card with the draft number and the new text, e.g. <code>2 New caption</code>.")
+    text = "\n".join(lines)
+    if _tg_len(text) > 3900 and compact < 2:
+        return _digest_text(dg, states, compact=compact + 1)
+    return text
+
+
+def _digest_kbd(dg: dict, states: dict | None = None) -> dict:
+    states = states or {}
+    rows = []
+    for it in dg.get("items") or []:
+        if it["slug"] in states:
+            continue
+        k = it["key"]
+        rows.append([{"text": f"✅ Publish {it['n']}", "callback_data": f"p:{k}"},
+                     {"text": f"🗑 Reject {it['n']}", "callback_data": f"r:{k}"}])
+    return {"inline_keyboard": rows}
+
+
+def _digest_states(db, dg: dict) -> dict:
+    out = {}
+    for it in dg.get("items") or []:
+        snap = db.collection("blogPosts").document(it["slug"]).get()
+        if not snap.exists:
+            out[it["slug"]] = "rejected"
+        elif (snap.to_dict() or {}).get("published"):
+            out[it["slug"]] = "published"
+    return out
+
+
+def _refresh_digest(db, dkey: str) -> None:
+    snap = db.collection("scoutDigests").document(dkey).get()
+    if not snap.exists:
+        return
+    dg = snap.to_dict() or {}
+    mid = dg.get("messageId")
+    if not mid:
+        return
+    states = _digest_states(db, dg)
+    tg("editMessageText", chat_id=CHAT_ID, message_id=mid, text=_digest_text(dg, states),
+       parse_mode="HTML", disable_web_page_preview=True, reply_markup=_digest_kbd(dg, states))
+
+
+def notify_scout_digests(db, now: datetime | None = None) -> None:
+    """Send each finished scout run's drafts as ONE card. A run is finished when every
+    pick is drafted or has failed; after DIGEST_WAIT_MIN minutes the card goes with
+    what is ready, and stragglers fall back to their own card."""
+    if not DIGEST:
+        return
+    keys = set()
+    for status in ("autodrafted", "accepted"):
+        for d in _where_eq(db.collection("researchCandidates"), "status", status).stream():
+            c = d.to_dict()
+            if _run_key(c) and not c.get("digestSent"):
+                keys.add(_run_key(c))
+    for key in sorted(keys):
+        try:
+            _maybe_send_digest(db, key, now or datetime.now().astimezone())
+        except Exception as e:  # one bad run must not block the others or the loop
+            print(f"digest {key} skipped: {e}")
+
+
+def _maybe_send_digest(db, key: str, now: datetime) -> None:
+    members = [d for d in _where_eq(db.collection("researchCandidates"), "scoutRun.at", key).stream()
+               if not d.to_dict().get("digestSent")]
+    items, pending, settling, failed, oldest = [], 0, 0, 0, None
+    for d in members:
+        c = d.to_dict()
+        t = _iso(c.get("createdAt"))
+        oldest = t if oldest is None or (t and t < oldest) else oldest
+        if c.get("status") == "skipped":
+            continue  # Sai already dismissed it
+        if not c.get("genRequestId"):
+            pending += 1  # not queued yet
+            continue
+        post = _post_for_request(db, c.get("genRequestId"))
+        if post is not None:
+            p = post.to_dict()
+            if not p.get("tgNotified") and not p.get("published") and p.get("generatedBy") == "watcher":
+                items.append((c, post, p))
+            continue
+        rid = c.get("genRequestId")
+        req = db.collection("blogGenRequests").document(rid).get() if rid else None
+        rstatus = (req.to_dict() or {}).get("status") if req is not None and req.exists else None
+        if rstatus in ("queued", "generating"):
+            pending += 1
+        elif rstatus == "ready":
+            settling += 1  # the draft is being written to the blog right now (or was deleted)
+        elif c.get("status") == "draftFailed" or rstatus == "failed" or rstatus is None:
+            failed += 1
+    waited = (now - oldest).total_seconds() / 60 if oldest else DIGEST_WAIT_MIN
+    if pending and (waited < DIGEST_WAIT_MIN or not items):
+        return  # still drafting: wait for the whole morning (or at least one draft)
+    if settling and waited < DIGEST_WAIT_MIN:
+        return
+    dkey = tgkey("digest:" + key)
+    if items:
+        first = items[0][0]
+        dg = {"key": key, "run": first.get("scoutRun") or {}, "failed": failed,
+              "createdAt": _now(), "items": []}
+        for n, (c, _post, p) in enumerate(items, 1):
+            bits = []
+            if c.get("belowBar") or (c.get("verdict") or {}).get("belowBar"):
+                bits.append("⚠️ below bar (thin day)")
+            bits += _x_bits(c)
+            dg["items"].append({"n": n, "slug": p["slug"], "key": tgkey(p["slug"]),
+                                "title": p.get("title") or c.get("title") or "",
+                                "summary": (p.get("summary") or "").strip(),
+                                "src": p.get("sourceUrl") or c.get("url") or "",
+                                "kind": c.get("kind") or "research", "bits": bits})
+        res = send(_digest_text(dg), reply_markup=_digest_kbd(dg))
+        mid = (res.get("result") or {}).get("message_id")
+        if mid is None:
+            print(f"digest notify FAILED {key}: {res}")
+            return  # nothing marked: the next loop retries
+        dg["messageId"] = mid
+        db.collection("scoutDigests").document(dkey).set(dg)
+        for n, (c, post, p) in enumerate(items, 1):
+            post.reference.update({"tgNotified": True, "tgMessageId": mid, "tgKey": tgkey(p["slug"]),
+                                   "tgIsPhoto": False, "tgDigest": dkey, "tgDigestN": n})
+            _awaiting_sync.add(p["slug"])
+        print(f"digest sent: {key} ({len(items)} drafts)")
+    for d in members:
+        d.reference.update({"digestSent": True, "digestKey": dkey})
+
+
 # ---- offset persistence + main loop -------------------------------------
 def _offset_doc(db):
     return db.collection("_botState").document("bloggersaibot")
@@ -620,6 +895,7 @@ def main():
             od.set({"offset": offset})
             notify_research_candidates(db)
             notify_failed_scout_drafts(db)
+            notify_scout_digests(db)
             notify_ready_drafts(db)
             sync_published_elsewhere(db)
         except Exception as e:
