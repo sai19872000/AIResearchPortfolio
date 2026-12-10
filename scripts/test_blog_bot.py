@@ -4,6 +4,7 @@
   - Photo-fallback draft notifications record tgIsPhoto=False and _edit_status edits text
   - _edit_status falls back to editMessageText if editMessageCaption fails on legacy drafts
   - _research_card HTML-escapes URLs containing & or quotes
+  - every scout card states the scout run's date/time (scheduled vs manual)
 All pure / offline. Run: python3 scripts/run_tests.py
 """
 import subprocess
@@ -353,3 +354,46 @@ def test_scout_draft_card_shows_pick_bar_and_source_and_fits_caption():
     visible = _html.unescape(_re.sub(r"<[^>]+>", "", card))
     assert len(visible) <= 1024, len(visible)
     assert bb._draft_card(p).startswith("📝")  # DM ideas: unchanged card
+
+
+_RUN = {"at": "2026-12-11T06:00-05:00", "tz": "EST", "scheduled": True}
+
+
+def test_scout_card_states_the_scheduled_run_date_time_and_still_fits():
+    import html as _html
+    import re as _re
+    bb = _load_blog_bot()
+    want = "🕕 Scout run: Fri 11 Dec 2026, 6:00 AM EST (scheduled)"
+    # worst-case caption (every field at its cap, privacy line, below-bar) + the run line
+    p = {"title": "T" * 300, "summary": "S" * 500, "linkedinPost": "L&" * 600,
+         "privacyFlag": True, "slug": "s" * 70, "sourceUrl": "https://example.com/x?a=1&b=2"}
+    card = bb._draft_card(p, _rec(kind="announcement", belowBar=True, scoutRun=_RUN))
+    assert want in card, card[:300]
+    visible = _html.unescape(_re.sub(r"<[^>]+>", "", card))
+    assert len(visible) <= 1024, len(visible)
+    # the two-tap card (SCOUT_AUTO_DRAFT=0) carries it too
+    assert want in bb._research_card(_rec(scoutRun=_RUN))
+    # a manual run says so, with its real start time
+    manual = {"at": "2026-12-10T17:42-05:00", "tz": "EST", "scheduled": False}
+    assert "Scout run: Thu 10 Dec 2026, 5:42 PM EST (manual run)" in bb._run_line({"scoutRun": manual})
+    # picks from before this change (no field) or a garbled one: no line, no crash
+    assert bb._run_line(_rec()) == "" and bb._run_line({"scoutRun": {"at": "x"}}) == ""
+    assert bb._run_line(None) == ""
+
+
+def test_failed_draft_card_states_the_run_date_time():
+    bb = _load_blog_bot()
+    db = _AddDB({
+        "researchCandidates": {"c1": _rec(status="autodrafted", notified=True,
+                                           genRequestId="r1", scoutRun=_RUN)},
+        "blogGenRequests": {"r1": {"status": "failed", "error": "boom"}},
+    })
+    sent = []
+
+    def fake_tg(m, **kw):
+        sent.append((m, kw))
+        return {"ok": True, "result": {"message_id": 78}}
+
+    with mock.patch.object(bb, "tg", fake_tg):
+        bb.notify_failed_scout_drafts(db)
+    assert "Scout run: Fri 11 Dec 2026, 6:00 AM EST (scheduled)" in sent[0][1]["text"]

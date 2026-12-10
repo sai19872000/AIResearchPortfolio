@@ -152,6 +152,47 @@ def test_prune_scout_keeps_files_and_newest_dirs():
         assert sorted(p.name for p in gen.iterdir()) == ["cid2", "cid3", "jev_shadow.jsonl"]
 
 
+
+def test_run_slot_inside_the_window_is_the_scheduled_slot():
+    from datetime import datetime, timedelta, timezone
+    est = timezone(timedelta(hours=-5), "EST")
+    r = rs.run_slot(datetime(2026, 12, 11, 6, 0, 4, tzinfo=est), at="06:00")
+    assert r == {"at": "2026-12-11T06:00-05:00", "tz": "EST", "scheduled": True}, r
+    # a late start (boot catch-up within the grace window) is still that morning's run
+    r = rs.run_slot(datetime(2026, 12, 11, 8, 30, tzinfo=est), at="06:00")
+    assert r["scheduled"] and r["at"] == "2026-12-11T06:00-05:00"
+
+
+def test_run_slot_outside_the_window_is_a_manual_run_at_its_start():
+    from datetime import datetime, timedelta, timezone
+    est = timezone(timedelta(hours=-5), "EST")
+    for h, m in ((17, 42), (5, 59), (9, 1)):
+        r = rs.run_slot(datetime(2026, 12, 10, h, m, tzinfo=est), at="06:00")
+        assert not r["scheduled"] and r["at"] == f"2026-12-10T{h:02d}:{m:02d}-05:00", r
+    assert rs.run_slot(datetime(2026, 12, 10, 6, 0, tzinfo=est), at="bad")["scheduled"] is False
+
+
+def test_write_recs_stamps_the_run_on_every_pick():
+    run = {"at": "2026-12-11T06:00-05:00", "tz": "EST", "scheduled": True}
+    stored = {}
+
+    class _Doc:
+        def __init__(self, k): self.k = k
+        def set(self, d): stored[self.k] = d
+
+    class _Col:
+        def document(self, k): return _Doc(k)
+
+    class _DB:
+        def collection(self, name): return _Col()
+
+    recs = [_c("A", 9, True), _c("B", 8, True)]
+    for c in recs:
+        c.update(source="openai", url="https://x/" + c["title"], signals={})
+    rs.write_recs(_DB(), recs, dry=False, run=run)
+    assert len(stored) == 2 and all(d["scoutRun"] == run for d in stored.values()), stored
+
+
 if __name__ == "__main__":
     for name in ["test_enough_cleared_returns_top_maxrecs_no_floor",
                  "test_two_cleared_returns_both_no_backfill",
@@ -164,7 +205,10 @@ if __name__ == "__main__":
                  "test_gate_thin_day_backfills_to_floor_end_to_end",
                  "test_anthropic_skips_category_tabs",
                  "test_arxiv_bad_xml_returns_empty_without_crash",
-                 "test_prune_scout_keeps_files_and_newest_dirs"]:
+                 "test_prune_scout_keeps_files_and_newest_dirs",
+                 "test_run_slot_inside_the_window_is_the_scheduled_slot",
+                 "test_run_slot_outside_the_window_is_a_manual_run_at_its_start",
+                 "test_write_recs_stamps_the_run_on_every_pick"]:
         globals()[name]()
         print(f"ok  {name}")
     print("PASS test_scout_floor")
